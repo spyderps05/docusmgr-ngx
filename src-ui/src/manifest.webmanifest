@@ -12,7 +12,7 @@
       "sizes": "any"
     }
   ],
-  "name": "Paperless-ngx",
-  "short_name": "Paperless-ngx",
+  "name": "GIMUDocusMgr",
+  "short_name": "GIMUDocusMgr",
   "start_url": "/"
 }
