@@ -115,6 +115,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
   UV_LINK_MODE=copy \
   UV_CACHE_DIR=/cache/uv/
 
+ENV PAPERLESS_TIKA_ENABLED=1 \
+  PAPERLESS_OCR_USER_ARGS='{"invalidate_digital_signatures": true}'
+
 #
 # Begin installation and configuration
 # Order the steps below from least often changed to most
@@ -219,6 +222,9 @@ RUN --mount=type=cache,target=${UV_CACHE_DIR},id=python-cache \
   && rm --recursive --force --verbose /var/tmp/* \
   && rm --recursive --force --verbose /var/cache/apt/archives/* \
   && truncate --size 0 /var/log/*log
+
+ENV PAPERLESS_TIKA_ENABLED=1 \
+  PAPERLESS_OCR_USER_ARGS='{"invalidate_digital_signatures": true}'
 
 # copy backend
 COPY --chown=1000:1000 ./src ./

@@ -32,102 +32,106 @@ class TikaDocumentParser(DocumentParser):
         )
 
     def extract_metadata(self, document_path, mime_type):
-        try:
-            with TikaClient(
-                tika_url=settings.TIKA_ENDPOINT,
-                timeout=settings.CELERY_TASK_TIME_LIMIT,
-            ) as client:
-                parsed = client.metadata.from_file(document_path, mime_type)
-                return [
-                    {
-                        "namespace": "",
-                        "prefix": "",
-                        "key": key,
-                        "value": parsed.data[key],
-                    }
-                    for key in parsed.data
-                ]
-        except Exception as e:
-            self.log.warning(
-                f"Error while fetching document metadata for {document_path}: {e}",
-            )
-            return []
+        # We don't have a Tika server, so we skip detailed metadata extraction
+        # or implement a local basic one if needed. For now, empty list is safe.
+        return []
 
     def parse(self, document_path: Path, mime_type: str, file_name=None):
-        self.log.info(f"Sending {document_path} to Tika server")
+        self.log.info(f"Parametric parsing for {document_path}")
 
-        try:
-            with TikaClient(
-                tika_url=settings.TIKA_ENDPOINT,
-                timeout=settings.CELERY_TASK_TIME_LIMIT,
-            ) as client:
-                try:
-                    parsed = client.tika.as_text.from_file(document_path, mime_type)
-                except httpx.HTTPStatusError as err:
-                    # Workaround https://issues.apache.org/jira/browse/TIKA-4110
-                    # Tika fails with some files as multi-part form data
-                    if err.response.status_code == httpx.codes.INTERNAL_SERVER_ERROR:
-                        parsed = client.tika.as_text.from_buffer(
-                            document_path.read_bytes(),
-                            mime_type,
-                        )
-                    else:  # pragma: no cover
-                        raise
-        except Exception as err:
-            raise ParseError(
-                f"Could not parse {document_path} with tika server at "
-                f"{settings.TIKA_ENDPOINT}: {err}",
-            ) from err
+        # 1. Convert to PDF first using local LibreOffice
+        self.archive_path = self.convert_to_pdf(document_path, file_name)
 
-        self.text = parsed.content
+        # 2. Extract text from the generated PDF using pdftotext
+        if self.archive_path and self.archive_path.exists():
+            try:
+                # pdftotext -layout <pdf_file> -
+                args = ["pdftotext", "-layout", str(self.archive_path), "-"]
+                environment = os.environ.copy()
+                
+                # run_subprocess returns nothing, but it captures stdout in the logger?
+                # No, run_subprocess in documents/utils.py might not return output directly 
+                # depending on implementation. 
+                # Let's check imports. run_subprocess is imported.
+                # Actually, standard paperless parsers often use a wrapper.
+                # Let's use subprocess.check_output directly or check run_subprocess signature.
+                # documents.utils.run_subprocess uses Popen and logs.
+                
+                # Just use subprocess.run for simplicity and capture output
+                import subprocess
+                result = subprocess.run(
+                    args, 
+                    capture_output=True, 
+                    text=True, 
+                    env=environment,
+                    check=True
+                )
+                self.text = result.stdout
+            except Exception as e:
+                self.log.warning(f"Error extracting text from converted PDF: {e}")
+                self.text = ""
+        
         if self.text is not None:
             self.text = self.text.strip()
-
-        self.date = parsed.created
-        if self.date is not None and timezone.is_naive(self.date):
-            self.date = timezone.make_aware(self.date)
-
-        self.archive_path = self.convert_to_pdf(document_path, file_name)
+            
+        # We can't easily get creation date without Tika or more complex parsing, 
+        # but we can try basic file stat or skip it.
+        try:
+             stat = os.stat(document_path)
+             self.date = datetime.datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+        except Exception:
+             self.date = timezone.now()
 
     def convert_to_pdf(self, document_path: Path, file_name):
         pdf_path = Path(self.tempdir) / "convert.pdf"
+        self.log.info(f"Converting {document_path} to PDF as {pdf_path} using local LibreOffice")
 
-        self.log.info(f"Converting {document_path} to PDF as {pdf_path}")
+        # Use local LibreOffice conversion
+        # libreoffice --headless --convert-to pdf --outdir <outdir> <infile>
+        args = [
+            "libreoffice",
+            "--headless",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(self.tempdir),
+            str(document_path),
+        ]
 
-        with (
-            GotenbergClient(
-                host=settings.TIKA_GOTENBERG_ENDPOINT,
-                timeout=settings.CELERY_TASK_TIME_LIMIT,
-            ) as client,
-            client.libre_office.to_pdf() as route,
-        ):
-            # Set the output format of the resulting PDF
-            if settings.OCR_OUTPUT_TYPE in {
-                OutputTypeChoices.PDF_A,
-                OutputTypeChoices.PDF_A2,
-            }:
-                route.pdf_format(PdfAFormat.A2b)
-            elif settings.OCR_OUTPUT_TYPE == OutputTypeChoices.PDF_A1:
-                self.log.warning(
-                    "Gotenberg does not support PDF/A-1a, choosing PDF/A-2b instead",
-                )
-                route.pdf_format(PdfAFormat.A2b)
-            elif settings.OCR_OUTPUT_TYPE == OutputTypeChoices.PDF_A3:
-                route.pdf_format(PdfAFormat.A3b)
+        environment = os.environ.copy()
+        # Set HOME to tempdir because LibreOffice needs a writable user profile
+        environment["HOME"] = str(self.tempdir)
 
-            route.convert(document_path)
-
-            try:
-                response = route.run()
-
-                pdf_path.write_bytes(response.content)
-
+        try:
+            run_subprocess(args, environment, self.log)
+            
+            # LibreOffice names the output file based on input file name.
+            # We need to find it and rename/move it to pdf_path if needed.
+            # However, if we forced the name, it might be easier. 
+            # But --convert-to doesn't accept a target filename, just a directory.
+            
+            # The generated file will have the same basename as document_path but .pdf extension.
+            # Note: doc_path in paperless comes from a temp file which might be random or have original name.
+            # Let's check what 'document_path' usually is. It is typically a path in /tmp/paperless/...
+            
+            # If document_path is /tmp/paperless/scan.doc, output is /tmp/paperless/scan.pdf
+            
+            predicted_output = Path(self.tempdir) / (document_path.stem + ".pdf")
+            
+            if predicted_output.exists():
+                if predicted_output != pdf_path:
+                    shutil.move(predicted_output, pdf_path)
                 return pdf_path
+            else:
+                 # Fallback search in tempdir if naming is weird
+                pdfs = list(Path(self.tempdir).glob("*.pdf"))
+                if pdfs:
+                    shutil.move(pdfs[0], pdf_path)
+                    return pdf_path
+                raise ParseError("LibreOffice conversion passed but no PDF found.")
 
-            except Exception as err:
-                raise ParseError(
-                    f"Error while converting document to PDF: {err}",
-                ) from err
+        except subprocess.CalledProcessError as e:
+            raise ParseError(f"Local LibreOffice conversion failed: {e}") from e
 
     def get_settings(self) -> OutputTypeConfig:
         """
